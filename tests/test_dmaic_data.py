@@ -36,6 +36,39 @@ class DmaicDataTests(unittest.TestCase):
                 self.assertTrue(pareto[DOWNTIME].is_monotonic_decreasing)
                 self.assertEqual(pareto.iloc[-1]["Porcentaje acumulado (%)"], 100)
         self.assertEqual(top_amef_risks(data["amef"])["NPR inicial"].tolist(), [720, 560, 450])
+        self.assertEqual(data["target_inactivity_rate"], 11.875)
+        self.assertAlmostEqual(
+            data["pilot_target_gap_pp"],
+            data["pilot_inactivity_rate"] - data["target_inactivity_rate"],
+        )
+        self.assertEqual(
+            data["measurement_system"],
+            {
+                "grr_percentage": 28.38,
+                "tolerance_percentage": 64.35,
+                "distinct_categories": 4,
+                "operator_difference_minutes": 3.13,
+                "operator_p_value_display": "<0.001",
+            },
+        )
+
+    def test_vsm_flow_and_pce_classification(self):
+        vsm = load_dmaic_data()["value_stream_map"]
+        self.assertEqual(len(vsm["stages"]), 7)
+        self.assertEqual(vsm["queue_wait_hours"], (24, 48))
+        self.assertEqual(vsm["reported_value_added_minutes"], 72)
+        self.assertEqual(vsm["provisional_value_added_minutes"], 60)
+        self.assertAlmostEqual(vsm["reported_pce_bounds"][0], 72 / (72 + 2880) * 100)
+        self.assertAlmostEqual(vsm["reported_pce_bounds"][1], 72 / (72 + 1440) * 100)
+        self.assertAlmostEqual(
+            vsm["provisional_pce_bounds"][0], 60 / (60 + 12 + 2880) * 100
+        )
+        self.assertAlmostEqual(
+            vsm["provisional_pce_bounds"][1], 60 / (60 + 12 + 1440) * 100
+        )
+        self.assertLess(vsm["reported_pce_bounds"][1], 5)
+        self.assertLess(vsm["provisional_pce_bounds"][1], 5)
+        self.assertIn("cotejaron con el reporte PDF", vsm["source_note"])
 
     def test_pareto_order_accumulation_and_zero_total(self):
         times = pd.DataFrame(
@@ -105,36 +138,87 @@ class DmaicDataTests(unittest.TestCase):
         self.assertFalse(app.get("link_button"))
         self.assertEqual(
             [tab.label for tab in app.tabs],
-            ["Análisis (Define, Measure, Analyze)", "Soluciones y Control (Improve, Control)"],
+            ["Datos y análisis", "Acciones propuestas y control"],
         )
-        self.assertEqual(len(app.tabs[0].get("plotly_chart")), 2)
+        self.assertEqual(len(app.tabs[0].get("plotly_chart")), 4)
+        analysis_metrics = {
+            metric.label: metric.value for metric in app.tabs[0].metric
+        }
         self.assertEqual(
-            [metric.value for metric in app.tabs[0].metric],
-            ["16.99%", "23.75%", "720", "560", "450"],
+            analysis_metrics["Inactividad en la muestra piloto (sep. 2026)"],
+            "16.99%",
+        )
+        self.assertEqual(analysis_metrics["Referencia histórica (semestre)"], "23.75%")
+        self.assertEqual(analysis_metrics["Brecha entre el piloto y la meta"], "5.12 p.p.")
+        self.assertEqual(analysis_metrics["Variación atribuida a la medición"], "28.38%")
+        self.assertEqual(analysis_metrics["Rango de tolerancia consumido"], "64.35%")
+        self.assertEqual(analysis_metrics["Niveles que puede distinguir"], "4")
+        self.assertEqual(
+            [metric.value for metric in app.tabs[0].metric[-3:]],
+            ["72 min", "24–48 h", "2.03–3.97%"],
         )
         self.assertEqual(
-            [metric.label for metric in app.tabs[0].metric[:2]],
-            ["Inactividad Muestra Piloto (Sep 2026)", "Línea Base Histórica Semestral"],
+            [
+                next(
+                    metric.delta
+                    for metric in app.tabs[0].metric
+                    if metric.label == "Inactividad en la muestra piloto (sep. 2026)"
+                ),
+                next(
+                    metric.delta
+                    for metric in app.tabs[0].metric
+                    if metric.label == "Referencia histórica (semestre)"
+                ),
+            ],
+            [
+                "915 min perdidos de 5,385 min totales",
+                "Meta: 11.88% (la mitad del histórico)",
+            ],
         )
-        self.assertEqual(
-            [metric.delta for metric in app.tabs[0].metric[:2]],
-            ["915 min perdidos de 5,385 min totales", "Meta CTQ: 11.87% (-50%)"],
+        analysis_copy = "\n".join(
+            element.value
+            for collection in (app.tabs[0].caption, app.tabs[0].markdown)
+            for element in collection
         )
+        self.assertIn("periodos distintos", analysis_copy)
+        self.assertIn("repetir la prueba", analysis_copy)
         self.assertEqual(
             [metric.value for metric in app.tabs[1].metric],
             ["2.21", "237,500", "4.0", "6,210"],
         )
         self.assertEqual(
             app.tabs[1].subheader[0].value,
-            "Acciones Recomendadas (Plan de Mejora AMEF)",
+            "Acciones recomendadas a partir del análisis de fallas (AMEF)",
         )
         self.assertEqual(
             [expander.label for expander in app.tabs[1].expander],
-            ["Poka Yoke Web", "Checklist y 5S", "Sensor Autonivelante 3D"],
+            [
+                "Evitar reservas excesivas",
+                "Revisar el material de impresión 3D",
+                "Simular el programa CNC antes de fabricar",
+            ],
         )
+        action_descriptions = [
+            expander.markdown[0].value for expander in app.tabs[1].expander
+        ]
+        self.assertIn("límite de tiempo", action_descriptions[0])
+        self.assertIn("Pesar el carrete", action_descriptions[1])
+        self.assertIn("herramienta de simulación", action_descriptions[2])
+        self.assertIn("no acciones implementadas", app.tabs[1].caption[0].value)
+        control_copy = "\n".join(element.value for element in app.tabs[1].markdown)
+        self.assertIn("frecuencias propuestas, pendientes de validación", control_copy)
+        self.assertIn("umbrales de intervención", control_copy)
+        self.assertEqual(
+            list(app.radio[0].options),
+            ["Estado actual reportado", "Estado futuro propuesto"],
+        )
+        app.radio[0].set_value("Estado futuro propuesto").run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.tabs[0].metric[-1].value, "Por medir")
+        self.assertEqual(len(app.tabs[0].get("plotly_chart")), 4)
         app.selectbox[0].set_value("Equipo Reservado").run()
         self.assertFalse(app.exception)
-        self.assertEqual(len(app.get("plotly_chart")), 2)
+        self.assertEqual(len(app.get("plotly_chart")), 4)
         self.assertEqual(
             [metric.value for metric in app.tabs[0].metric[:2]],
             ["16.99%", "23.75%"],

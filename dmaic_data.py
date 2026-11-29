@@ -11,6 +11,71 @@ DOWNTIME = "Tiempo Inactividad / Downtime (min)"
 GROUP_FIELDS = ("Tipo Equipo", "Equipo Reservado")
 RISK_FIELDS = ("Descripción", "Modo de falla", "Causa", "NPR inicial")
 
+
+class VsmStage(TypedDict):
+    title: str
+    current: str
+    future: str
+
+
+class ValueStreamData(TypedDict):
+    stages: tuple[VsmStage, ...]
+    reservation_minutes: float
+    setup_minutes: float
+    execution_minutes: float
+    queue_wait_hours: tuple[int, int]
+    reported_value_added_minutes: float
+    reported_pce_bounds: tuple[float, float]
+    provisional_value_added_minutes: float
+    provisional_pce_bounds: tuple[float, float]
+    source_note: str
+
+
+class MeasurementSystemData(TypedDict):
+    grr_percentage: float
+    tolerance_percentage: float
+    distinct_categories: int
+    operator_difference_minutes: float
+    operator_p_value_display: str
+
+
+_VSM_STAGES: tuple[VsmStage, ...] = (
+    {
+        "title": "Programación y reserva\nde estación",
+        "current": "Reserva: 2 min\n(reportado)",
+        "future": "Límite temporal de reserva web\n(NPR 720)",
+    },
+    {
+        "title": "Inspección y preparación\npreoperativa",
+        "current": "Tiempo del paso:\npor medir",
+        "future": "Pesar carrete y verificar\nmaterial vs. slicer (NPR 560)",
+    },
+    {
+        "title": "Encendido y configuración\ndel equipo",
+        "current": "Tiempo del paso:\npor medir",
+        "future": "Tiempo futuro:\npor medir",
+    },
+    {
+        "title": "Carga de programa,\nherramientas y material",
+        "current": "Tiempo del paso:\npor medir",
+        "future": "Validar programa CAM y\nsimulación (NPR 450)",
+    },
+    {
+        "title": "Operación académica\n3D / CNC / PLC",
+        "current": "Ejecución efectiva:\n60 min (reportado)",
+        "future": "Tiempo futuro:\npor medir en piloto",
+    },
+    {
+        "title": "Atención de fallas y\nrecuperación",
+        "current": "Duración:\npor medir",
+        "future": "Método de control:\npor definir",
+    },
+    {
+        "title": "Registro operativo\nen bitácora",
+        "current": "Detalle y duración:\npor medir",
+        "future": "Variables y frecuencia:\npor definir",
+    },
+)
 _TIME_GROUPS = {
     "Tipo Equipo": (
         ("Impresora 3D", 3090.0, 810.0),
@@ -51,26 +116,19 @@ _RISKS = (
 )
 _CHARTER = {
     "problema": (
-        "Durante los últimos años, la Celda de Manufactura de la Universidad "
-        "TecMilenio ha presentado diversos fallos y problemas de disponibilidad "
-        "en su maquinaria, ocasionando paros no programados, retrasos y la necesidad "
-        "de modificar o sustituir proyectos escolares planeados para las clases. "
-        "En el último semestre, la celda registró un 23.75% de tiempo de inactividad "
-        "no programado (237,500 DPMO / Nivel Sigma 2.21) Estas situaciones afectan "
-        "el desarrollo normal de las materias, ya que limitan el tiempo disponible "
-        "para que los alumnos trabajen con los equipos."
+        "En el último semestre, los equipos de la Celda de Manufactura estuvieron "
+        "detenidos sin planearlo el 23.75% del tiempo. Los paros retrasan las "
+        "prácticas y pueden obligar a cambiar los proyectos escolares."
     ),
     "objetivo": (
-        "Reducir en un 50% el tiempo total de inactividad no programado (downtime) "
-        "en la maquinaria de la Celda de Manufactura con respecto a la línea base "
-        "que se cuantificará en la fase de Medición, alcanzando la meta para el "
-        "31 de diciembre de 2026"
+        "Reducir a la mitad el tiempo que los equipos están detenidos sin planearlo, "
+        "tomando como referencia el nivel histórico de 23.75%. La meta es alcanzar "
+        "11.875% para el 31 de diciembre de 2026."
     ),
     "alcance": (
-        "El proyecto está delimitado exclusivamente a la Celda de Manufactura de "
-        "la Universidad TecMilenio, enfocándose en evaluar y analizar el proceso "
-        "general de disponibilidad y funcionamiento de la maquinaria asignada a "
-        "dicha línea durante las actividades académicas."
+        "El proyecto revisa la reserva, preparación y uso de los equipos de la "
+        "Celda de Manufactura durante las actividades académicas. No incluye otros "
+        "laboratorios ni la compra de maquinaria o licencias."
     ),
 }
 
@@ -82,9 +140,12 @@ class DmaicData(TypedDict):
     pilot_inactivity_rate: float
     historical_inactivity_rate: float
     target_inactivity_rate: float
+    pilot_target_gap_pp: float
+    measurement_system: MeasurementSystemData
     charter_summary: dict[str, str]
     times_by_group: dict[str, pd.DataFrame]
     amef: pd.DataFrame
+    value_stream_map: ValueStreamData
 
 
 def _numeric(values: pd.Series, field: str) -> pd.Series:
@@ -104,6 +165,21 @@ def _validate_group(frame: pd.DataFrame, group_by: str) -> None:
         raise ValueError("La agrupación contiene etiquetas vacías.")
 
 
+def _pce_bounds(
+    value_added_minutes: float,
+    non_value_added_min_minutes: float,
+    non_value_added_max_minutes: float,
+) -> tuple[float, float]:
+    return (
+        value_added_minutes
+        / (value_added_minutes + non_value_added_max_minutes)
+        * 100,
+        value_added_minutes
+        / (value_added_minutes + non_value_added_min_minutes)
+        * 100,
+    )
+
+
 @st.cache_data(show_spinner=False)
 def load_dmaic_data() -> DmaicData:
     """Devuelve una copia cacheada del estudio, sin registros individuales."""
@@ -114,16 +190,58 @@ def load_dmaic_data() -> DmaicData:
     pilot_times = times_by_group["Tipo Equipo"]
     downtime_minutes = float(pilot_times[DOWNTIME].sum())
     total_minutes = float(pilot_times[OPERATING_TIME].sum()) + downtime_minutes
+    reservation_minutes = 2.0
+    setup_minutes = 10.0
+    execution_minutes = 60.0
+    queue_wait_hours = (24, 48)
+    queue_wait_min_minutes = queue_wait_hours[0] * 60
+    queue_wait_max_minutes = queue_wait_hours[1] * 60
+    reported_value_added_minutes = reservation_minutes + setup_minutes + execution_minutes
+    provisional_value_added_minutes = execution_minutes
+    pilot_inactivity_rate = downtime_minutes / total_minutes * 100
+    historical_inactivity_rate = 23.75
+    target_inactivity_rate = 11.875
     return {
         "updated_at": "2026-11-20",
         "pilot_downtime_minutes": downtime_minutes,
         "pilot_total_minutes": total_minutes,
-        "pilot_inactivity_rate": downtime_minutes / total_minutes * 100,
-        "historical_inactivity_rate": 23.75,
-        "target_inactivity_rate": 11.87,
+        "pilot_inactivity_rate": pilot_inactivity_rate,
+        "historical_inactivity_rate": historical_inactivity_rate,
+        "target_inactivity_rate": target_inactivity_rate,
+        "pilot_target_gap_pp": pilot_inactivity_rate - target_inactivity_rate,
+        "measurement_system": {
+            "grr_percentage": 28.38,
+            "tolerance_percentage": 64.35,
+            "distinct_categories": 4,
+            "operator_difference_minutes": 3.13,
+            "operator_p_value_display": "<0.001",
+        },
         "charter_summary": _CHARTER.copy(),
         "times_by_group": times_by_group,
         "amef": pd.DataFrame(_RISKS, columns=list(RISK_FIELDS)),
+        "value_stream_map": {
+            "stages": _VSM_STAGES,
+            "reservation_minutes": reservation_minutes,
+            "setup_minutes": setup_minutes,
+            "execution_minutes": execution_minutes,
+            "queue_wait_hours": queue_wait_hours,
+            "reported_value_added_minutes": reported_value_added_minutes,
+            "reported_pce_bounds": _pce_bounds(
+                reported_value_added_minutes,
+                queue_wait_min_minutes,
+                queue_wait_max_minutes,
+            ),
+            "provisional_value_added_minutes": provisional_value_added_minutes,
+            "provisional_pce_bounds": _pce_bounds(
+                provisional_value_added_minutes,
+                reservation_minutes + setup_minutes + queue_wait_min_minutes,
+                reservation_minutes + setup_minutes + queue_wait_max_minutes,
+            ),
+            "source_note": (
+                "Las cifras del VSM se cotejaron con el reporte PDF; el periodo y "
+                "el método deben confirmarse con los registros originales."
+            ),
+        },
     }
 
 
