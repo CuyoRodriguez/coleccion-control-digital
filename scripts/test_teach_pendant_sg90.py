@@ -149,6 +149,25 @@ class TeachPendantSG90Tests(unittest.TestCase):
         self.assertFalse(any('Controlador' in d.value.columns for d in self.app.dataframe))
         self.assertEqual(len(self.app.get('progress')), 0)
 
+    def test_rna_sg90_simula_y_bloquea_exportacion(self):
+        modo = next(select for select in self.app.selectbox if select.label == 'Modo de control')
+        self.actualizar(modo.set_value('Cinemático con RNA'))
+        for punto in ((-80, 110), (-70, 120)):
+            self.coordenadas(*punto)
+            self.pulsar('hmi_agregar')
+        self.pulsar('hmi_ejecutar')
+
+        self.assertFalse(self.app.exception)
+        cuadros = self.app.session_state['cuadros']
+        self.assertTrue(cuadros)
+        self.assertTrue(all(cuadro['rna'] is not None for cuadro in cuadros))
+        self.assertTrue(any('solo simulación' in aviso.value for aviso in self.app.info))
+        self.assertTrue(self.app.button('ver_telemetria').disabled)
+        ino = next(d for d in self.app.get('download_button') if d.proto.label == '⚙')
+        self.assertTrue(ino.proto.disabled)
+        self.assertTrue(any('Paquete sin trayectoria' in c.value for c in self.app.caption))
+        self.assertTrue(self.app.button('ejecutar_robot_usb').disabled)
+
     def test_feedforward_dinamico_con_k_simula_sin_exportar_ni_enviar(self):
         self.actualizar(next(select for select in self.app.selectbox if select.label == 'Modo de control').set_value(
             'Feedforward dinámico + Realimentación de estados (K)'

@@ -1,7 +1,7 @@
 # Contexto para un chat nuevo de Copilot
 
 Carpeta de traspaso del proyecto **Brazo robótico SG90 (2 GDL) y 4 GDL**.
-Última actualización: 20 de noviembre de 2026 · versión v0.7 (etiqueta `v0.7`).
+Última actualización: 29 de noviembre de 2026 · versión v0.7.
 
 ## Cómo usar esta carpeta
 
@@ -25,6 +25,8 @@ de trabajar:
 | [05_comandos_y_pruebas.md](./05_comandos_y_pruebas.md) | Comandos exactos para pruebas, scripts, Arduino y servidor |
 | [06_decisiones_y_lecciones.md](./06_decisiones_y_lecciones.md) | Por qué se hizo así, trampas conocidas y preferencias de trabajo |
 | [07_guia_grabacion_companeros.md](./07_guia_grabacion_companeros.md) | Mensaje listo para pedir videos de prueba a los compañeros |
+| [Anexo técnico SG90](../docs/actividad_15/ANEXO_TECNICO_SG90.md) | Ecuaciones, estados, ZOH, K, RNA y código |
+| [Cierre C1–C4](../docs/actividad_15/CIERRE_RETROALIMENTACION.md) | Matriz de revisión y evidencia pendiente para la actividad |
 
 ## Dónde está el código
 

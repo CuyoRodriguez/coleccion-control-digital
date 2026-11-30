@@ -3,7 +3,7 @@
 Todos se ejecutan en PowerShell desde la raíz del proyecto
 (`C:\Users\seb10\Documents\Codigo Pagina`).
 
-## Suite de pruebas SG90 (29 pruebas, ~2 min)
+## Suite de pruebas SG90
 
 ```powershell
 $env:PYTHONUTF8=1
@@ -12,6 +12,16 @@ uv run --offline --python 3.11 --with numpy==1.24.3 --with streamlit==1.65.0 --w
 
 - `PYTHONUTF8=1` evita errores con acentos y símbolos (°, ², etc.).
 - Las pruebas no abren puertos USB reales.
+
+## RNA SG90 y separación de hardware
+
+```powershell
+$env:PYTHONUTF8=1
+uv run --offline --python 3.11 --with numpy==1.24.3 --with scikit-learn==1.2.2 python -m unittest scripts.test_rna_sg90
+uv run --offline --python 3.11 --with numpy==1.24.3 --with streamlit==1.65.0 --with streamlit-option-menu --with scipy==1.15.3 --with plotly==7.1.0 --with matplotlib==3.7.1 --with control --with pyserial --with joblib --with scikit-learn==1.2.2 python -m unittest scripts.test_teach_pendant_sg90.TeachPendantSG90Tests.test_rna_sg90_simula_y_bloquea_exportacion
+```
+
+La validación de error usa poses sintéticas y no equivale a una prueba física.
 
 ## Servidor local (Streamlit)
 

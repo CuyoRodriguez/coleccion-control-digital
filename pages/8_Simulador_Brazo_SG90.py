@@ -36,6 +36,11 @@ from helpers.classical_control_helper import (
     calcular_dinamica, calcular_ganancia_estados_zoh, derivadas_referencia, dinamica_completa,
     g, m1, m2, matrices_estado_continuo, paso_control_clasico,
 )
+from helpers.rna_sg90_helper import (
+    entrenar_rna_sg90,
+    indice_trazo_ruta,
+    predecir_rna_sg90,
+)
 from helpers.comparador_control_sg90 import TOLERANCIA_FINAL_MM, comparar_controladores, metricas_control
 from helpers.exportacion_autonoma_sg90 import generar_autonomo
 from helpers.trajectory_validation_helper import motivo_rechazo_trayectoria
@@ -61,7 +66,6 @@ ESTADO_LIBRE = 'Posicionamiento libre'
 ESTADO_SOLDADURA = 'Soldadura'
 TIPOS_SEGMENTO = (ESTADO_LIBRE, ESTADO_REPOSO, ESTADO_SOLDADURA)
 MODOS_NO_DISPONIBLES = {
-    'Cinemático con RNA': 'La RNA se entrenó con el brazo de 9 m (L1=5, L2=4); aún no existe una para el SG90.',
     MODO_RL: 'La política RL (v13_c) se entrenó con el brazo de 9 m y obstáculos; aún no existe una para el SG90.',
 }
 AVISO_PID = ('El PID puro no sostiene el brazo: la gravedad lo vence con estas ganancias (error de decenas de mm). '
@@ -749,10 +753,8 @@ def contactos_obstaculos(qs, obstaculos):
 
 @st.cache_resource(show_spinner='Cargando modelo RNA...')
 def cargar_rna():
-    """Carga la RNA guardada por el simulador de escritorio (no entrena aquí)."""
-    if not os.path.exists(RUTA_MODELO_RNA):
-        return None
-    return joblib.load(RUTA_MODELO_RNA)
+    """Entrena una RNA local específica del SG90; no carga ni adapta el modelo histórico de 9 m."""
+    return entrenar_rna_sg90()
 
 
 @st.cache_resource(show_spinner='Cargando política RL...')
@@ -892,11 +894,28 @@ def simular(
         K_estado, _, _, _ = calcular_ganancia_estados_zoh(A_estado, B_estado, dt)
     derivadas = derivadas_referencia(q_d, trayectoria, dt)
     for indice, (q_d, (dq_d, ddq_d)) in enumerate(zip(trayectoria, derivadas)):
-        (q, dq, err_int), cuadro = paso_control_clasico(
-            q, dq, err_int, q_d, modo, Kp, Kd, Ki, dt=dt, dq_d=dq_d, ddq_d=ddq_d,
-            K_estado=K_estado,
-        )
-        cuadro.update(rna=None, estado_operacional=estado_operacional)
+        if modo == 'Cinemático con RNA':
+            if mlp is None:
+                raise ValueError('La RNA SG90 no está disponible.')
+            xs_d, ys_d = fk(q_d[0], q_d[1])
+            q_rna = predecir_rna_sg90(mlp, xs_d[2], ys_d[2])
+            q, dq = q_rna.copy(), np.zeros(2)
+            err_int = np.zeros(2)
+            M, G = calcular_dinamica(q)
+            error = q_d - q
+            u_pid = Kp * error + Kd * (0.0 - dq) + Ki * err_int
+            cuadro = {
+                'q': q.copy(), 'dq': dq.copy(), 'q_d': q_d.copy(), 'error': error,
+                'u_pid': u_pid, 'u_ff': np.zeros(2), 'u_estado': np.zeros(2),
+                'tau': u_pid, 'M': M, 'G': G,
+            }
+        else:
+            (q, dq, err_int), cuadro = paso_control_clasico(
+                q, dq, err_int, q_d, modo, Kp, Kd, Ki, dt=dt, dq_d=dq_d, ddq_d=ddq_d,
+                K_estado=K_estado,
+            )
+        cuadro.update(rna=q.copy() if modo == 'Cinemático con RNA' else None,
+                      estado_operacional=estado_operacional)
         if plan_soldadura is None:
             cuadro['fase_operacional'] = 'Posicionamiento'
             cuadro['soldadura_activa'] = False
@@ -1166,6 +1185,8 @@ with st.container(key='ribbon_sg90'):
                 st.info('Control experimental: solo simulación; exportación y envío físico bloqueados.')
             elif modo == MODO_DINAMICO_FF_K:
                 st.info('Feedforward dinámico + K se aplica solo al modelo virtual; nunca al servo físico.')
+            elif modo == 'Cinemático con RNA':
+                st.info('RNA experimental entrenada para el SG90: solo simulación; exportación y envío físico bloqueados.')
             elif modo == 'PID':
                 st.warning(f'⚠️ {AVISO_PID}')
             st.caption('Controlador')
@@ -1221,7 +1242,7 @@ with st.container(key='ribbon_sg90'):
 fila1 = st.columns([1.2, 1])
 fila3 = st.columns(2)
 
-mlp = None  # la RNA no está disponible para el SG90
+mlp = cargar_rna() if modo == 'Cinemático con RNA' else None
 
 # Espaciado compacto del resumen matemático (fórmulas LaTeX con menos margen vertical)
 st.markdown("""
@@ -1692,7 +1713,7 @@ def figura_animacion(trayectoria):
     fig = figura_plotly(0, interactivo=False, con_rejilla=False)
     indices = {trazo.name: i for i, trazo in enumerate(fig.data)}
     i_ideal = indices['Ruta Ideal (Setpoint)']
-    i_real = indices['Ruta Real (Robot)']
+    i_real = indice_trazo_ruta(indices, bool(trayectoria and trayectoria[0]['rna'] is not None))
     i_brazo = indices['Brazo']
 
     fig.frames = [
@@ -2830,7 +2851,8 @@ def _mostrar_asistencia_simulador():
             '| PID + Feedforward | Añade compensación de gravedad al PID e integra la dinámica. |\n'
             '| PID + Feedforward dinámico | Feedforward completo con corrección PID; modo de comparación virtual. |\n'
             '| Feedforward dinámico + Realimentación de estados (K) | Conserva el feedforward y reemplaza la corrección PID por K; solo modelo virtual. |\n'
-            '| Cinemático con RNA / RL (PPO) | No disponibles aquí; el entrenamiento RL 2-DOF se desarrolla en un entorno separado y no controla hardware. |'
+            '| Cinemático con RNA | MLP experimental entrenada para el SG90 al seleccionar el modo; solo simulación. |\n'
+            '| RL (PPO) | No disponible aquí; el entrenamiento 2-DOF sigue separado y no controla hardware. |'
         )
         st.markdown(
             '**Ganancias:** Kp actúa sobre el error, Kd amortigua la velocidad y Ki acumula el error. '

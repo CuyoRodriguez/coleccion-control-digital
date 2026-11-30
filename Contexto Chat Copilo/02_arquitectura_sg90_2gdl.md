@@ -30,6 +30,20 @@ scripts/comparar_trayectorias_sg90.py → error en mm + gráfica
 - En `pages/8_Simulador_Brazo_SG90.py`: `fk`, `ruta_efector` (debe estar
   definida **antes** de `construir_plan_soldadura`) e `ik`, alrededor de la línea 671.
 
+## Cinemático con RNA (experimental)
+
+La MLP de `helpers/rna_sg90_helper.py` aproxima la cinemática inversa del SG90:
+entrada `(x,y)` en mm y salida `(q1,q2)` en rad. Se entrena en memoria con
+6,000 muestras sintéticas de eslabones de 100 mm y ángulos de 5°–170°; no carga
+el modelo `.pkl` del brazo de 9 m ni la política PPO. La predicción queda
+limitada a la zona articular y no se persiste.
+
+Una validación virtual reproducible de 512 poses reportó error cartesiano medio
+2.90 mm, P95 7.13 mm y máximo 15.35 mm. No es una medición del prototipo ni una
+garantía cerca de singularidades. Este modo es solo simulación y está bloqueado
+para exportación y envío USB. Véase el
+[anexo de Actividad 15](../docs/actividad_15/ANEXO_TECNICO_SG90.md).
+
 ## Generador de trayectorias (`assets/trayectoria_hmi_sg90.py`)
 
 - `suave(u)`: perfil quíntico `10u³ − 15u⁴ + 6u⁵` (velocidad y aceleración cero en los extremos).

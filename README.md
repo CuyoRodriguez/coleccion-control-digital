@@ -56,6 +56,12 @@ python -m streamlit run .\app.py --server.address localhost --server.port 8506
 
 ## Brazo SG90 de 2 GDL
 
+El modo experimental **Cinemático con RNA** entrena en memoria una MLP para
+aproximar la cinemática inversa de esta geometría. Es solo simulación: no usa
+los pesos del brazo de 9 m y no se exporta ni se envía al hardware. El
+[anexo técnico de Actividad 15](docs/actividad_15/ANEXO_TECNICO_SG90.md)
+documenta su validación virtual y los límites del modelo.
+
 - **Control HMI** permite probar poses y editar la secuencia virtual. El
   movimiento manual por USB físico requiere una instancia local iniciada con
   el comando anterior y el modo de control **Cinemático**.

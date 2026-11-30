@@ -16,7 +16,7 @@ B_VISC = 0.003               # Fricción viscosa articular (N·m·s/rad), valor 
 MODOS_DINAMICOS = ('PID', 'PID + Feedforward')
 MODO_DINAMICO_FF = 'PID + Feedforward dinámico'
 MODO_DINAMICO_FF_K = 'Feedforward dinámico + Realimentación de estados (K)'
-MODOS_SOLO_SIMULACION = (MODO_DINAMICO_FF, MODO_DINAMICO_FF_K)
+MODOS_SOLO_SIMULACION = ('Cinemático con RNA', MODO_DINAMICO_FF, MODO_DINAMICO_FF_K)
 Q_OPERACION_ESTADOS = np.radians([90.0, 90.0])
 POLOS_ESTADO = np.array([-2.4 + 1.8j, -2.4 - 1.8j, -3.2 + 2.4j, -3.2 - 2.4j])
 
