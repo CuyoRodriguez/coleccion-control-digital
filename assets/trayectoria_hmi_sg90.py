@@ -5,6 +5,8 @@ from scipy.interpolate import CubicSpline
 
 from .hardware_sg90.reproducir_simulacion_sg90 import ACEL_MAX_DEG_S2, VEL_MAX_DEG_S
 
+FACTOR_MARGEN_LIMITES = 0.95
+
 
 def suave(u):
     """Progreso con velocidad y aceleración nulas en ambos extremos."""
@@ -19,7 +21,10 @@ def _temporizar(q_inicio, muestrear, pasos, dt, tramos=1):
         pico_acel = 2 * np.max(np.abs(dq[[0, -1]])) / dt
         if len(dq) > 1:
             pico_acel = max(pico_acel, np.max(np.abs(np.diff(dq, axis=0))) / dt)
-        factor = max(np.max(np.abs(dq)) / VEL_MAX_DEG_S, np.sqrt(pico_acel / ACEL_MAX_DEG_S2))
+        factor = max(
+            np.max(np.abs(dq)) / (VEL_MAX_DEG_S * FACTOR_MARGEN_LIMITES),
+            np.sqrt(pico_acel / (ACEL_MAX_DEG_S2 * FACTOR_MARGEN_LIMITES)),
+        )
         if factor <= 1:
             return list(q)
         pasos = max(pasos + 1, int(np.ceil(pasos * factor)))

@@ -2,7 +2,8 @@
 
 Misma interfaz que 7_Simulador_Brazo_Robotico.py, con la escala y la dinámica del robot real (v0.2):
 L1 = L2 = 100 mm, 50 g por eslabón, torque pico de 0.15 N·m, q1 y q2 en [5°, 170°] y codo q2 >= 0.
-Los modos Cinemático y PID + Feedforward están activos; PID puro, RNA y RL se muestran como no disponibles
+Los modos Cinemático y PID + Feedforward están activos; el feedforward dinámico y K son solo virtuales.
+PID puro, RNA y RL se muestran como no disponibles
 (la RNA y el RL se entrenaron con el modelo de 9 m y todavía no existen para este robot). Sin obstáculos.
 Las unidades de posición están en mm; la dinámica se calcula en SI (m, kg, N·m).
 """
@@ -15,7 +16,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import zipfile
 from urllib.parse import urlparse
 import joblib
 import matplotlib.pyplot as plt
@@ -24,36 +24,37 @@ import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
 from matplotlib.figure import Figure
-from scipy.signal import cont2discrete, place_poles
+from scipy.signal import cont2discrete
 from matplotlib.patches import Circle, Rectangle
 from assets.reporte_sg90 import informe_html, interfaz_grabacion
 from assets.trayectoria_hmi_sg90 import planificar_articular, planificar_recorrido
 from assets.control_vivo_sg90 import ControlVivoSG90
 from assets.hardware_sg90.reproducir_simulacion_sg90 import ACEL_MAX_DEG_S2, VEL_MAX_DEG_S, crear_trayectoria
+from helpers.classical_control_helper import (
+    B_VISC, L1, L2, LM1, LM2, MODOS_DINAMICOS, MODOS_SOLO_SIMULACION,
+    MODO_DINAMICO_FF, MODO_DINAMICO_FF_K, POLOS_ESTADO,
+    calcular_dinamica, calcular_ganancia_estados_zoh, derivadas_referencia, dinamica_completa,
+    g, m1, m2, matrices_estado_continuo, paso_control_clasico,
+)
 from helpers.comparador_control_sg90 import TOLERANCIA_FINAL_MM, comparar_controladores, metricas_control
 from helpers.exportacion_autonoma_sg90 import generar_autonomo
 from helpers.trajectory_validation_helper import motivo_rechazo_trayectoria
+from helpers.trayectoria_hmi_sg90 import construir_plan_soldadura as _construir_plan_soldadura
+from helpers.zip_helper import crear_zip_sg90
 from scripts.auditar_trayectoria_sg90 import figura_telemetria
 
 # =====================================================================
 # PARÁMETROS FÍSICOS Y CONSTANTES (idénticos al simulador de escritorio)
 # =====================================================================
-L1, L2 = 100.0, 100.0        # mm (geometría y espacio de trabajo)
-LM1, LM2 = L1 / 1000, L2 / 1000   # m (dinámica)
-m1, m2 = 0.05, 0.05          # kg por eslabón (eslabón + servo)
-g = 9.81
 dt = 0.02
 PASOS_POR_FRAME = 2
-TORQUE_MAX = 0.15            # N·m, valor pico del SG90
-DQ_MAX = 10.0                # rad/s
-SUBPASOS = 10                # la integración con un solo paso de 20 ms diverge con estas inercias
 Q_MIN_DEG, Q_MAX_DEG = 5.0, 170.0   # límites seguros: no forzar el acrílico contra los topes
-I_MAX = 0.05                 # N·m, anti-windup del término integral
 
 KP_INICIAL, KD_INICIAL, KI_INICIAL = 0.02, 0.005, 0.01   # mismas ganancias que el entorno v0.2
-B_VISC = 0.003               # Fricción viscosa articular (N·m·s/rad), valor base del entorno v0.2
-MODOS_DINAMICOS = ('PID', 'PID + Feedforward')  # Únicos modos con dinámica: aplica el análisis en el plano z
-MODOS = ('Cinemático', 'PID', 'PID + Feedforward', 'Cinemático con RNA', 'Control por RL (PPO)')
+MODOS = (
+    'Cinemático', 'PID', 'PID + Feedforward', 'Cinemático con RNA',
+    'Control por RL (PPO)', MODO_DINAMICO_FF, MODO_DINAMICO_FF_K,
+)
 MODO_RL = MODOS[4]
 ESTADO_REPOSO = 'Reposo'
 ESTADO_LIBRE = 'Posicionamiento libre'
@@ -701,26 +702,6 @@ def ik(x, y):
     return t1, t2
 
 
-def dinamica_completa(q, dq):
-    """M(q), C(q, dq), G(q) de dos varillas uniformes (centro de masa en L/2, inercia m·L²/12), en SI."""
-    r1, r2 = LM1 / 2, LM2 / 2
-    i1, i2 = m1 * LM1**2 / 12, m2 * LM2**2 / 12
-    c2, s2 = np.cos(q[1]), np.sin(q[1])
-    m12 = i2 + m2 * (r2**2 + LM1 * r2 * c2)
-    M = np.array([[i1 + m1 * r1**2 + i2 + m2 * (LM1**2 + r2**2 + 2 * LM1 * r2 * c2), m12],
-                  [m12, i2 + m2 * r2**2]])
-    h = -m2 * LM1 * r2 * s2
-    C = np.array([[h * dq[1], h * (dq[0] + dq[1])], [-h * dq[0], 0.0]])
-    G = np.array([(m1 * r1 + m2 * LM1) * g * np.cos(q[0]) + m2 * r2 * g * np.cos(q[0] + q[1]),
-                  m2 * r2 * g * np.cos(q[0] + q[1])])
-    return M, C, G
-
-
-def calcular_dinamica(q):
-    M, _, G = dinamica_completa(q, np.zeros(2))
-    return M, G
-
-
 def calcular_jacobiano(q):
     s1, c1 = np.sin(q[0]), np.cos(q[0])
     s12, c12 = np.sin(q[0] + q[1]), np.cos(q[0] + q[1])
@@ -816,30 +797,9 @@ def construir_trayectoria(q_inicio, waypoints_q):
 
 
 def construir_plan_soldadura(q_inicio, punto_a, punto_x):
-    """Genera una aproximación articular y una pasada A→X recta en cartesiano, validando cada muestra por IK."""
-    punto_a = np.asarray(punto_a, dtype=float)
-    punto_x = np.asarray(punto_x, dtype=float)
-    q_a = ik(*punto_a)
-    q_x = ik(*punto_x)
-    if q_a[0] is None or q_x[0] is None:
-        raise ValueError('A y X deben ser alcanzables dentro del espacio de trabajo y los límites articulares.')
-
-    q_inicio = np.asarray(q_inicio, dtype=float)
-    aproximacion = (
-        planificar_articular(q_inicio, [q_a], PASOS_POR_TRAMO, dt)
-        if not np.allclose(q_inicio, q_a, atol=1e-9)
-        else []
-    )
-    trayectoria_soldadura = planificar_recorrido(q_a, [punto_x], fk, ik, PASOS_POR_TRAMO, dt=dt)
-    puntos_xy = ruta_efector(trayectoria_soldadura)
-    trayectoria_q = [*aproximacion, *trayectoria_soldadura]
-    indice_inicio = len(aproximacion)
-    indice_fin = indice_inicio + len(trayectoria_soldadura)
-    return (
-        tuple(tuple(float(valor) for valor in q) for q in trayectoria_q),
-        tuple(tuple(float(valor) for valor in xy) for xy in puntos_xy),
-        indice_inicio,
-        indice_fin,
+    return _construir_plan_soldadura(
+        q_inicio, punto_a, punto_x, fk=fk, ik=ik, ruta_efector=ruta_efector,
+        pasos=PASOS_POR_TRAMO, dt=dt,
     )
 
 
@@ -926,39 +886,17 @@ def simular(
     trayectoria += [trayectoria[-1]] * PASOS_ASENTAMIENTO
     cuadros = []
 
-    for indice, q_d in enumerate(trayectoria):
-        error = q_d - q
-        err_int = err_int + error * dt
-        if Ki > 0:
-            err_int = np.clip(err_int, -I_MAX / Ki, I_MAX / Ki)
-        u_pid = Kp * error + Kd * (0.0 - dq) + Ki * err_int
-        M, G = calcular_dinamica(q)
-        u_ff = np.zeros(2)
-        q_rna = None
-
-        if modo == 'Cinemático':
-            q, dq, tau = q_d.copy(), np.zeros(2), u_pid
-        elif modo in MODOS_DINAMICOS:
-            if modo == 'PID + Feedforward':
-                u_ff = G  # gravedad con la q medida, como el maestro del entorno v0.2
-            tau = np.clip(u_pid + u_ff, -TORQUE_MAX, TORQUE_MAX)
-            h = dt / SUBPASOS
-            for _ in range(SUBPASOS):
-                Mh, C, Gh = dinamica_completa(q, dq)
-                friccion = B_VISC * dq
-                dq = np.clip(dq + np.linalg.solve(Mh, tau - C @ dq - Gh - friccion) * h, -DQ_MAX, DQ_MAX)
-                q = q + dq * h
-                tope = (q < 0.0) | (q > np.pi)
-                q = np.clip(q, 0.0, np.pi)
-                dq = np.where(tope, 0.0, dq)
-        else:
-            raise ValueError(f'Modo no disponible para el SG90: {modo}')
-
-        cuadro = {
-            'q': q.copy(), 'dq': dq.copy(), 'q_d': q_d.copy(), 'error': error, 'u_pid': u_pid,
-            'u_ff': u_ff, 'tau': tau, 'M': M, 'G': G, 'rna': q_rna,
-            'estado_operacional': estado_operacional,
-        }
+    K_estado = None
+    if modo == MODO_DINAMICO_FF_K:
+        A_estado, B_estado = matrices_estado_continuo(Q_INICIAL)
+        K_estado, _, _, _ = calcular_ganancia_estados_zoh(A_estado, B_estado, dt)
+    derivadas = derivadas_referencia(q_d, trayectoria, dt)
+    for indice, (q_d, (dq_d, ddq_d)) in enumerate(zip(trayectoria, derivadas)):
+        (q, dq, err_int), cuadro = paso_control_clasico(
+            q, dq, err_int, q_d, modo, Kp, Kd, Ki, dt=dt, dq_d=dq_d, ddq_d=ddq_d,
+            K_estado=K_estado,
+        )
+        cuadro.update(rna=None, estado_operacional=estado_operacional)
         if plan_soldadura is None:
             cuadro['fase_operacional'] = 'Posicionamiento'
             cuadro['soldadura_activa'] = False
@@ -1158,9 +1096,9 @@ if 'hmi_clic_pendiente' in st.session_state:
 
 with st.container(key='ribbon_sg90'):
     (tab_simulacion, tab_analisis, tab_navegacion, tab_selector_robot,
-     tab_codigo, tab_robot, tab_asistencia) = st.tabs(
+     tab_codigo, tab_robot, tab_asistencia, tab_vision) = st.tabs(
         ['Simulación', 'Análisis de Control', 'Navegación', 'Robot',
-         'Código del robot', 'Enviar al robot físico (local)', 'Asistencia']
+         'Código del robot', 'Enviar al robot físico (local)', 'Asistencia', 'Visión (etapa 1)']
     )
     with tab_simulacion, st.container(key='grupos_simulacion'):
         col_transporte, col_tiempo, col_estado, col_puntos, col_reporte = st.columns([1.1, 1.25, 1.1, 1.5, 0.8])
@@ -1224,14 +1162,18 @@ with st.container(key='ribbon_sg90'):
             modo = st.selectbox('Modo de control', MODOS, index=2)
             if modo in MODOS_NO_DISPONIBLES:
                 st.warning(f'🚧 **No disponible para el robot SG90.** {MODOS_NO_DISPONIBLES[modo]}')
+            elif modo == MODO_DINAMICO_FF:
+                st.info('Control experimental: solo simulación; exportación y envío físico bloqueados.')
+            elif modo == MODO_DINAMICO_FF_K:
+                st.info('Feedforward dinámico + K se aplica solo al modelo virtual; nunca al servo físico.')
             elif modo == 'PID':
                 st.warning(f'⚠️ {AVISO_PID}')
             st.caption('Controlador')
         with col_fallas:
             falla_sensor = st.toggle("Falla de Sensor", key="falla_sensor")
             falla_m2 = st.toggle("Falla M2 (codo)", key="falla_m2")
-            control_optimo = st.toggle("Control Óptimo", key="control_optimo")
-            st.caption('Análisis diagnóstico: no modifica el movimiento del brazo.')
+            control_optimo = st.toggle("Calcular K para análisis", key="control_optimo")
+            st.caption('El modo Feedforward dinámico + K aplica la matriz K al torque virtual.')
             st.caption('Diagnóstico')
         with col_ganancias:
             ganancia_p, ganancia_d, ganancia_i = st.columns(3)
@@ -1847,7 +1789,7 @@ def html_animacion_grafica(trayectoria, multiplicador):
 
 def html_analisis_control(analisis):
     polos_latex = r",\;".join(
-        rf"{polo.real:.1f}{polo.imag:+.1f}j" for polo in analisis['polos']
+        f"{polo.real:.3f}{polo.imag:+.3f}j" for polo in analisis['polos_z']
     )
     if analisis['K'] is None:
         if st.session_state.get('control_optimo', False):
@@ -1860,8 +1802,9 @@ def html_analisis_control(analisis):
     else:
         control_optimo_html = (
             rf'\[K = {matriz_latex(analisis["K"])}\]' +
-            rf'<div class="nota">Polos con \(\zeta \approx 0.8\): \({polos_latex}\). '
-            r'$\Delta\tau=-K\,\Delta x$; ganancia diagnóstica, no aplicada al servo.</div>'
+            rf'<div class="nota">Polos asignados en \(z\): \({polos_latex}\). '
+            r'$\tau=\tau_{ref}-K(x-x_{ref})$; aplicada al modelo virtual solo en el modo correspondiente, '
+            r'nunca al servo físico.</div>'
         )
 
     return f"""
@@ -1962,7 +1905,7 @@ def mostrar_plano(contenedor, k):
         st.rerun()
 
 
-def figura_diagrama(q_d, error, u_pid, u_ff, tau, q, figsize=(8, 4)):
+def figura_diagrama(q_d, error, u_pid, u_ff, tau, q, figsize=(8, 4), *, modo='PID', u_estado=None):
     fig = Figure(figsize=figsize, facecolor=COLOR_PANEL)
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set_facecolor(COLOR_PANEL)
@@ -1987,7 +1930,8 @@ def figura_diagrama(q_d, error, u_pid, u_ff, tau, q, figsize=(8, 4)):
     ax.text(3.4, y, r'$\Sigma$', color=COLOR_TEXTO, ha='center', va='center', fontsize=16)
     ax.text(2.75, y + 0.9, '+', color=COLOR_TEXTO, fontsize=16, ha='center')
     ax.text(3.95, y - 1.35, '−', color=COLOR_TEXTO, fontsize=18, ha='center')
-    caja(5.0, 3.0, 'Controlador\nPID')
+    es_estado = modo == MODO_DINAMICO_FF_K
+    caja(5.0, 3.0, 'Realimentación\nK' if es_estado else 'Controlador\nPID')
     caja(9.2, 3.0, 'Dinámica\nRobot')
     caja(13.7, 1.8, '$q$')
 
@@ -2007,7 +1951,11 @@ def figura_diagrama(q_d, error, u_pid, u_ff, tau, q, figsize=(8, 4)):
     estilo = dict(color=COLOR_ACENTO, ha='center', fontsize=10, family='monospace')
     ax.text(1.2, y - 1.2, f"[{deg(q_d[0]):.0f}°, {deg(q_d[1]):.0f}°]", **estilo)
     ax.text(4.6, y + 1.3, f"e=[{deg(error[0]):.1f}°, {deg(error[1]):.1f}°]", **estilo)
-    ax.text(6.5, y - 1.15, f"u_PID=[{u_pid[0] * 1e3:.0f}, {u_pid[1] * 1e3:.0f}] mN·m", **estilo)
+    if es_estado:
+        u_estado = np.zeros(2) if u_estado is None else u_estado
+        ax.text(6.5, y - 1.15, f"u_K=[{u_estado[0] * 1e3:.0f}, {u_estado[1] * 1e3:.0f}] mN·m", **estilo)
+    else:
+        ax.text(6.5, y - 1.15, f"u_PID=[{u_pid[0] * 1e3:.0f}, {u_pid[1] * 1e3:.0f}] mN·m", **estilo)
     ax.text(6.5, y - 1.65, f"u_FF=[{u_ff[0] * 1e3:.0f}, {u_ff[1] * 1e3:.0f}] mN·m", **estilo)
     ax.text(10.7, y - 1.15, f"τ=[{tau[0] * 1e3:.0f}, {tau[1] * 1e3:.0f}] mN·m", **estilo)
     ax.text(14.6, y - 1.2, f"[{deg(q[0]):.0f}°, {deg(q[1]):.0f}°]", **estilo)
@@ -2042,22 +1990,11 @@ def figura_polos(M):
     return fig
 
 
-def matrices_estado_continuo(q, M):
-    """Matrices A y B del modelo linealizado para x = [q1, q2, dq1, dq2]."""
-    a = m2 * (LM2 / 2) * g * np.sin(q[0] + q[1])
-    Kg = -np.array([[(m1 * LM1 / 2 + m2 * LM1) * g * np.sin(q[0]) + a, a],
-                    [a, a]])                       # dG/dq
-    Minv = np.linalg.solve(M, np.eye(2))
-    A = np.block([[np.zeros((2, 2)), np.eye(2)],
-                  [-Minv @ Kg, -Minv * B_VISC]])
-    B = np.vstack([np.zeros((2, 2)), Minv])
-    return A, B
-
-
-def analizar_controlabilidad_observabilidad(q_operacion, falla_sensor, falla_m2, control_optimo):
+def analizar_controlabilidad_observabilidad(
+    q_operacion, falla_sensor, falla_m2, control_optimo, K_nominal=False,
+):
     """Analiza el modelo linealizado y, si es controlable, asigna polos por realimentación de estados."""
-    M, _, _ = dinamica_completa(q_operacion, np.zeros(2))
-    A, B = matrices_estado_continuo(q_operacion, M)
+    A, B = matrices_estado_continuo(q_operacion)
     C = (np.hstack([np.eye(2), np.zeros((2, 2))])
          if falla_sensor else np.eye(4))
     B_efectiva = B.copy()
@@ -2070,10 +2007,13 @@ def analizar_controlabilidad_observabilidad(q_operacion, falla_sensor, falla_m2,
     rango_observabilidad = int(np.linalg.matrix_rank(observabilidad))
     rango_controlabilidad = int(np.linalg.matrix_rank(controlabilidad))
 
-    polos = np.array([-2.4 + 1.8j, -2.4 - 1.8j, -3.2 + 2.4j, -3.2 - 2.4j])
+    polos = POLOS_ESTADO
+    polos_z = np.exp(polos * dt)
     K = None
-    if control_optimo and rango_controlabilidad == n:
-        K = np.asarray(place_poles(A, B_efectiva, polos).gain_matrix, dtype=float)
+    if control_optimo and (K_nominal or rango_controlabilidad == n):
+        K, _, _, polos_z = calcular_ganancia_estados_zoh(
+            A, B if K_nominal else B_efectiva, dt, polos,
+        )
 
     return {
         'A': A,
@@ -2084,6 +2024,7 @@ def analizar_controlabilidad_observabilidad(q_operacion, falla_sensor, falla_m2,
         'rango_observabilidad': rango_observabilidad,
         'rango_controlabilidad': rango_controlabilidad,
         'polos': polos,
+        'polos_z': polos_z,
         'K': K,
     }
 
@@ -2201,11 +2142,11 @@ def actualizar_resumen_matematico(cuadro, placeholders, indice, total, analisis)
     if analisis['K'] is not None:
         placeholders['ganancia'].latex(rf'K = {matriz_latex(analisis["K"])}')
         polos = ', '.join(
-            f'{polo.real:.1f}{polo.imag:+.1f}j' for polo in analisis['polos']
+            f'{polo.real:.3f}{polo.imag:+.3f}j' for polo in analisis['polos_z']
         )
         placeholders['ganancia_info'].caption(
-            f'place_poles MIMO; ζ ≈ 0.8. Polos: {polos}. '
-            'Δτ = −K Δx; ganancia diagnóstica, no aplicada al servo.'
+            f'place_poles discreto MIMO; polos en z: {polos}. '
+            'K actúa en la simulación virtual al seleccionar este modo; no controla el servo físico.'
         )
     elif control_optimo:
         placeholders['ganancia'].info(
@@ -2227,19 +2168,23 @@ if cuadros:
     q, dq, q_d, error, u_pid, u_ff, tau = (
         c[k] for k in ('q', 'dq', 'q_d', 'error', 'u_pid', 'u_ff', 'tau')
     )
+    u_estado = c.get('u_estado', np.zeros(2))
 else:
     q = st.session_state.estado['q']
     dq = st.session_state.estado['dq']
     q_d = st.session_state.estado['q_d']
     frame_index = 0
     error = u_pid = u_ff = np.zeros(2)
+    u_estado = np.zeros(2)
     tau = np.zeros(2)
 
 M, _, G = dinamica_completa(q, dq)
 xs, ys = fk(q[0], q[1])
 J = calcular_jacobiano(q)
 analisis_control = analizar_controlabilidad_observabilidad(
-    Q_INICIAL, falla_sensor, falla_m2, control_optimo
+    Q_INICIAL, falla_sensor, falla_m2,
+    control_optimo or modo == MODO_DINAMICO_FF_K,
+    K_nominal=modo == MODO_DINAMICO_FF_K,
 )
 reporte_control = (
     'Análisis de control SG90 (linealización en q0 = [90°, 90°])\n'
@@ -2307,10 +2252,12 @@ def _dialogo_reporte_completo():
             'Velocidad visual': f'{multiplicador_velocidad:g}x',
             'Duración aproximada del video': f'{duracion_ms / 1000:.1f} s',
             'Falla sensor / M2': f'{falla_sensor} / {falla_m2}',
-            'Control óptimo diagnóstico': control_optimo,
+            'Modo Feedforward dinámico + K': modo == MODO_DINAMICO_FF_K,
             'Rangos Wo / Wc': f'{analisis_control["rango_observabilidad"]}/4 · {analisis_control["rango_controlabilidad"]}/4',
             'Última meta IK': 'Incluida en el resumen' if waypoints else 'N/A (añade una meta)',
-            'K diagnóstica': ('Disponible; no aplicada al movimiento' if analisis_control['K'] is not None
+            'Ganancia K': ('Aplicada al modelo virtual' if modo == MODO_DINAMICO_FF_K
+                           else 'Disponible para análisis; no cambia el movimiento'
+                           if analisis_control['K'] is not None
                               else 'Desactivada' if not control_optimo else 'No disponible: sistema no controlable'),
         },
     }
@@ -2328,7 +2275,9 @@ def _dialogo_reporte_completo():
         ('Controlabilidad Wc', analisis_control['controlabilidad'], ''),
     ])
     if analisis_control['K'] is not None:
-        matrices.append(('Ganancia diagnóstica K', analisis_control['K'], ''))
+        etiqueta_k = ('Ganancia aplicada en simulación K' if modo == MODO_DINAMICO_FF_K
+                      else 'Ganancia K para análisis')
+        matrices.append((etiqueta_k, analisis_control['K'], ''))
     st.caption(
         f'El video reconstruye el brazo y su resumen durante aproximadamente {duracion_ms / 1000:.1f} s. '
         'Se genera en este navegador; no se envían datos a ningún servicio externo.'
@@ -2504,7 +2453,7 @@ else:
 # =====================================================================
 with fila3[0]:
     # Estado final de la simulación (estático): Matplotlib no se anima sin parpadeo
-    fig_d = figura_diagrama(q_d, error, u_pid, u_ff, tau, q)
+    fig_d = figura_diagrama(q_d, error, u_pid, u_ff, tau, q, modo=modo, u_estado=u_estado)
     st.pyplot(fig_d, clear_figure=True)
     plt.close(fig_d)
 with fila3[1]:
@@ -2514,6 +2463,10 @@ with fila3[1]:
             st.pyplot(figura_polos(M), clear_figure=True)
         with tab_z:
             st.pyplot(figura_plano_z(q, M), clear_figure=True)
+    elif modo == MODO_DINAMICO_FF:
+        st.info('El análisis lineal mostrado para PID no incluye la nueva prealimentación dinámica.')
+    elif modo == MODO_DINAMICO_FF_K:
+        st.info('K se calcula por asignación de polos en el modelo linealizado; consulta la matriz en el análisis.')
     else:
         st.info('El análisis de estabilidad en el plano s/z no aplica en modos puramente cinemáticos '
                 'ni en el control por RL: no integran la dinámica del brazo. Selecciona "PID" o '
@@ -2532,12 +2485,17 @@ def _leer_hw(nombre):
 
 
 def _trayectoria_robot_actual():
+    if modo in MODOS_SOLO_SIMULACION:
+        return None, f'El modo "{modo}" solo está disponible en simulación; no se exporta ni envía.'
     rechazo = motivo_rechazo_trayectoria(
         secuencia=st.session_state.secuencia_operacional,
-        tipo_reposo=ESTADO_REPOSO, cantidad_cuadros=len(cuadros),
-        indice_secuencia=st.session_state.indice_secuencia, firma_actual=firma_robot,
+        tipo_reposo=ESTADO_REPOSO,
+        cantidad_cuadros=len(cuadros),
+        indice_secuencia=st.session_state.indice_secuencia,
+        firma_actual=firma_robot,
         firma_calculada=st.session_state.get('robot_firma_calculada'),
-        contexto_actual=contexto_robot, contexto_calculado=st.session_state.get('robot_contexto_calculado'),
+        contexto_actual=contexto_robot,
+        contexto_calculado=st.session_state.get('robot_contexto_calculado'),
     )
     if rechazo is not None:
         return None, rechazo
@@ -2566,6 +2524,36 @@ def _mostrar_comparador_control(resultados):
         'El éxito exige error final ≤ 5 mm, velocidad ≤ 40 °/s y aceleración ≤ 120 °/s². '
         'Son diferencias discretas con reposo supuesto en los extremos, no límites físicos verificados.'
     )
+    anterior = resultados['PID + Feedforward']
+    mejorado = resultados[MODO_DINAMICO_FF_K]
+    st.markdown('#### Evidencia 3 · Anterior vs. mejorado')
+    st.dataframe([
+        {
+            'Versión': 'Anterior · Actividad 15',
+            'Controlador': 'PID + Feedforward',
+            'Éxito': 'Sí' if anterior['exito'] else 'No',
+            'Error medio (mm)': round(anterior['error_medio'], 2),
+            'Error final (mm)': round(anterior['error_final'], 2),
+            'Velocidad máx. (°/s)': round(anterior['vel_max'], 2),
+            'Aceleración máx. (°/s²)': round(anterior['acel_max'], 2),
+        },
+        {
+            'Versión': 'Mejorado · simulación',
+            'Controlador': MODO_DINAMICO_FF_K,
+            'Éxito': 'Sí' if mejorado['exito'] else 'No',
+            'Error medio (mm)': round(mejorado['error_medio'], 2),
+            'Error final (mm)': round(mejorado['error_final'], 2),
+            'Velocidad máx. (°/s)': round(mejorado['vel_max'], 2),
+            'Aceleración máx. (°/s²)': round(mejorado['acel_max'], 2),
+        },
+    ], hide_index=True)
+    st.caption(
+        'Cambio de error (anterior − mejorado): '
+        f'medio {anterior["error_medio"] - mejorado["error_medio"]:+.2f} mm · '
+        f'final {anterior["error_final"] - mejorado["error_final"]:+.2f} mm. '
+        'Un valor positivo indica menor error en el controlador mejorado.'
+    )
+    st.markdown('#### Comparación ampliada de controladores')
     st.dataframe([
         {
             'Controlador': nombre,
@@ -2582,7 +2570,7 @@ def _mostrar_comparador_control(resultados):
     figura_xy.add_trace(go.Scatter(x=xy_ref[:, 0], y=xy_ref[:, 1], name='Referencia',
                                    line=dict(dash='dash', color='gray')))
     figura_error = go.Figure()
-    tiempo = np.arange(1, len(xy_ref) + 1) * dt
+    tiempo = np.arange(1, len(referencia) + 1) * dt
     for nombre, resultado in resultados.items():
         xy = resultado['xy']
         figura_xy.add_trace(go.Scatter(x=xy[:, 0], y=xy[:, 1], name=nombre))
@@ -2628,7 +2616,7 @@ with panel_evaluacion:
     if st.button('Comparar controladores', key='comparar_controladores_sg90', disabled=kpi is None):
         try:
             resultados = comparar_controladores(
-                st.session_state.robot_inicio_calculado, referencia, (Kp, Kd, Ki), dt, ruta_efector, simular,
+                st.session_state.robot_inicio_calculado, referencia, (Kp, Kd, Ki), dt, ruta_efector,
             )
         except ValueError as exc:
             st.session_state.pop('comparacion_control_sg90', None)
@@ -2640,43 +2628,12 @@ with panel_evaluacion:
     if comparacion:
         _mostrar_comparador_control(comparacion['resultados'])
     elif kpi is not None:
-        st.caption('Compara Cinemático, PID y PID + Feedforward con la misma referencia.')
+        st.caption('Compara los cinco controladores con la misma referencia.')
 
 
 @st.cache_data
 def _zip_paquete_hw(trayectoria_json=None):
-    # Estructura que exige el script: hardware/ junto a entorno_entrenamiento_sg90.py;
-    # el IDE de Arduino exige que el .ino esté en una carpeta del mismo nombre.
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
-        z.writestr('brazo_sg90_export/entorno_entrenamiento_sg90.py', _leer_hw('entorno_entrenamiento_sg90.py'))
-        z.writestr('brazo_sg90_export/geometria_bloques_sg90.py', _leer_hw('geometria_bloques_sg90.py'))
-        z.writestr('brazo_sg90_export/hardware/enviar_trayectoria_sg90.py', _leer_hw('enviar_trayectoria_sg90.py'))
-        z.writestr('brazo_sg90_export/hardware/reproducir_simulacion_sg90.py', _leer_hw('reproducir_simulacion_sg90.py'))
-        with open(os.path.join(os.path.dirname(DIR_HW), 'control_vivo_sg90.py'), 'rb') as f:
-            z.writestr('brazo_sg90_export/hardware/control_vivo_sg90.py', f.read())
-        z.writestr('brazo_sg90_export/hardware/brazo_sg90/brazo_sg90.ino', _leer_hw('brazo_sg90.ino'))
-        if trayectoria_json is not None:
-            z.writestr('brazo_sg90_export/hardware/trayectoria.json', trayectoria_json)
-        z.writestr('brazo_sg90_export/LEEME.txt', (
-            'Reproduccion de la simulacion desde el PC por USB.\n'
-            + ('Incluye trayectoria.json v2 con los pulsos nominales y tiempos calculados por la web.\n'
-               if trayectoria_json is not None else
-               'SIN TRAYECTORIA. Agrega puntos, simula y vuelve a exportar para incluirla.\n')
-            + 'El firmware no ejecuta movimientos al descargar ni al cargar el sketch.\n'
-            'Instala Adafruit PWM Servo Driver Library en Arduino IDE y calibra antes de mover.\n'
-            'Conserva la calibracion PWM verificada del robot; el ejemplo usa 1000-2000 us.\n'
-            'En una terminal, desde la carpeta hardware:\n'
-            'python -m pip install pyserial\n'
-            'python reproducir_simulacion_sg90.py --seco\n'
-            'python reproducir_simulacion_sg90.py --puerto COM3\n'
-            'Sustituye COM3 por tu puerto. loop:// es solo eco, no mueve hardware.\n'
-            'El programa pide confirmacion y aplica la pose inicial sin rampa; espera 1 s antes del recorrido.\n'
-            'Usa el firmware de este ZIP para las consignas en microsegundos. El PCA9685 aplica su propia resolucion.\n'
-            'El ACK confirma recepcion, no posicion. Si el serial se retrasa, interrumpe sin recuperar en rafaga.\n'
-            'Ctrl+C detiene el envio, no corta la alimentacion de los servos.\n'
-        ))
-    return buf.getvalue()
+    return crear_zip_sg90(DIR_HW, trayectoria_json)
 
 
 @st.cache_data
@@ -2871,6 +2828,8 @@ def _mostrar_asistencia_simulador():
             '| Cinemático | Sigue las referencias articulares sin integrar la dinámica; recomendado para explorar trayectorias. |\n'
             '| PID | Permite comparar el efecto de la gravedad; con las ganancias iniciales no sostiene el brazo. |\n'
             '| PID + Feedforward | Añade compensación de gravedad al PID e integra la dinámica. |\n'
+            '| PID + Feedforward dinámico | Feedforward completo con corrección PID; modo de comparación virtual. |\n'
+            '| Feedforward dinámico + Realimentación de estados (K) | Conserva el feedforward y reemplaza la corrección PID por K; solo modelo virtual. |\n'
             '| Cinemático con RNA / RL (PPO) | No disponibles aquí; el entrenamiento RL 2-DOF se desarrolla en un entorno separado y no controla hardware. |'
         )
         st.markdown(
@@ -2889,8 +2848,11 @@ def _mostrar_asistencia_simulador():
             '**Falla M2** anula la segunda columna de B en el diagnóstico.'
         )
         st.info(
-            'Las fallas y Control Óptimo son diagnósticos: no modifican la simulación ni el hardware. '
-            'Control Óptimo calcula K por asignación de polos MIMO; no es LQR y K no se aplica a los servos.'
+            'Las fallas son diagnósticas. “Calcular K para análisis” solo muestra la matriz; '
+            '“PID + Feedforward dinámico” usa corrección PID, mientras que '
+            '“Feedforward dinámico + Realimentación de estados (K)” reemplaza esa corrección por K. '
+            'Ambos son virtuales y el segundo limita el torque. '
+            'Es asignación de polos, no LQR, y nunca controla los servos.'
         )
         st.markdown(
             '**Planos S/Z:** aparecen en los modos dinámicos PID y PID + Feedforward. '
@@ -2917,7 +2879,7 @@ def _mostrar_asistencia_simulador():
             'restablecer ejes y descargar una imagen PNG.\n\n'
             '**Resumen matemático:** acompaña el cuadro mostrado con estado articular, '
             'cinemática directa/inversa, Jacobiano, dinámica y discretización. '
-            'También incluye W_o, W_c y, cuando es posible, la ganancia diagnóstica K.'
+            'También incluye W_o, W_c y, cuando es posible, la ganancia K usada por el modo seleccionado.'
         )
         st.markdown(
             '**No mezcles estas magnitudes:**\n\n'
@@ -3122,6 +3084,15 @@ def _hmi_es_local():
         and st.context.ip_address in (None, '127.0.0.1', '::1')
         and urlparse(st.context.url or '').hostname in loopback
     )
+
+
+with tab_vision:
+    try:
+        from helpers.interfaz_vision_sg90 import interfaz_vision
+    except ImportError as exc:
+        st.error(f'Visión no disponible: {exc}. Instala la dependencia OpenCV contrib del proyecto.')
+    else:
+        interfaz_vision(datos_robot, ik, fk, _hmi_es_local())
 
 
 def _enviar_robot(puerto, trayectoria_json):

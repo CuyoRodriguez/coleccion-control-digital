@@ -12,7 +12,10 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from assets.control_vivo_sg90 import ControlVivoSG90
-from assets.trayectoria_hmi_sg90 import ACEL_MAX_DEG_S2, VEL_MAX_DEG_S, planificar_articular, planificar_recorrido
+from assets.trayectoria_hmi_sg90 import (
+    ACEL_MAX_DEG_S2, FACTOR_MARGEN_LIMITES, VEL_MAX_DEG_S, planificar_articular,
+    planificar_recorrido,
+)
 
 RAIZ = Path(__file__).resolve().parents[1]
 
@@ -44,6 +47,11 @@ class TrayectoriaHMITests(unittest.TestCase):
         self.assertLess(np.max(np.abs(velocidad[len(ida):len(ida) + 2])), 1.0)
         self.assertLessEqual(np.max(np.abs(velocidad)), VEL_MAX_DEG_S)
         self.assertLessEqual(np.max(np.abs(np.diff(velocidad, axis=0))) / 0.02, ACEL_MAX_DEG_S2)
+        self.assertLessEqual(np.max(np.abs(velocidad)), VEL_MAX_DEG_S * FACTOR_MARGEN_LIMITES + 1e-8)
+        self.assertLessEqual(
+            np.max(np.abs(np.diff(velocidad, axis=0))) / 0.02,
+            ACEL_MAX_DEG_S2 * FACTOR_MARGEN_LIMITES + 1e-8,
+        )
 
     def test_rechaza_ruta_con_extremos_validos_pero_interior_prohibido(self):
         fk = lambda x, y: ([0, x], [0, y])
@@ -118,7 +126,7 @@ class TeachPendantSG90Tests(unittest.TestCase):
         self.assertEqual(self.app.session_state['secuencia_operacional'], [])
         self.assertEqual(self.app.session_state['cuadros'], [])
 
-    def test_comparador_muestra_kpi_y_tres_controladores_sin_alterar_trayectoria(self):
+    def test_comparador_muestra_kpi_y_controladores_sin_alterar_trayectoria(self):
         self.coordenadas(-80, 110)
         self.pulsar('hmi_agregar')
         self.pulsar('hmi_ejecutar')
@@ -129,7 +137,10 @@ class TeachPendantSG90Tests(unittest.TestCase):
         self.app.button('comparar_controladores_sg90').click().run()
         self.assertFalse(self.app.exception)
         tablas = [d.value for d in self.app.dataframe if 'Controlador' in d.value.columns]
-        self.assertEqual(list(tablas[-1]['Controlador']), ['Cinemático', 'PID', 'PID + Feedforward'])
+        self.assertEqual(list(tablas[-1]['Controlador']), [
+            'Cinemático', 'PID', 'PID + Feedforward', 'PID + Feedforward dinámico',
+            'Feedforward dinámico + Realimentación de estados (K)',
+        ])
         self.assertTrue(any('Ver gráficas de comparación' == e.label for e in self.app.expander))
         np.testing.assert_array_equal(np.asarray([c['q'] for c in self.app.session_state['cuadros']]), poses)
         next(slider for slider in self.app.slider if slider.label == 'Kp').set_value(0.03).run()
@@ -137,6 +148,46 @@ class TeachPendantSG90Tests(unittest.TestCase):
         self.assertTrue(self.app.button('comparar_controladores_sg90').disabled)
         self.assertFalse(any('Controlador' in d.value.columns for d in self.app.dataframe))
         self.assertEqual(len(self.app.get('progress')), 0)
+
+    def test_feedforward_dinamico_con_k_simula_sin_exportar_ni_enviar(self):
+        self.actualizar(next(select for select in self.app.selectbox if select.label == 'Modo de control').set_value(
+            'Feedforward dinámico + Realimentación de estados (K)'
+        ))
+        for punto in ((-80, 110), (-70, 120)):
+            self.coordenadas(*punto)
+            self.pulsar('hmi_agregar')
+        self.pulsar('hmi_ejecutar')
+        self.assertFalse(self.app.exception)
+        cuadros = self.app.session_state['cuadros']
+        self.assertTrue(cuadros)
+        self.assertTrue(any(np.linalg.norm(c['u_estado']) > 0 for c in cuadros))
+        self.assertTrue(any('100%' in p.proto.text and 'Éxito' in p.proto.text
+                            for p in self.app.get('progress')))
+        self.assertTrue(any('Feedforward dinámico + K se aplica solo al modelo virtual'
+                            in e.value for e in self.app.info))
+        self.assertTrue(self.app.button('ver_telemetria').disabled)
+        ino = next(d for d in self.app.get('download_button') if d.proto.label == '⚙')
+        self.assertTrue(ino.proto.disabled)
+        self.assertTrue(any('Paquete sin trayectoria' in c.value for c in self.app.caption))
+        self.actualizar(self.app.checkbox('hmi_confirmar_vivo').check())
+        self.assertTrue(self.app.button('hmi_activar_vivo').disabled)
+        confirmacion = next(c for c in self.app.checkbox if c.label == 'Calibración y área verificadas')
+        self.actualizar(confirmacion.check())
+        self.assertTrue(self.app.button('ejecutar_robot_usb').disabled)
+        self.app.button('comparar_controladores_sg90').click().run()
+        self.assertFalse(self.app.exception)
+        resultado = self.app.session_state['comparacion_control_sg90']['resultados'][
+            'Feedforward dinámico + Realimentación de estados (K)'
+        ]
+        cuadros = self.app.session_state['cuadros']
+        referencia = np.asarray([c['q_d'] for c in cuadros])
+        q = np.asarray([c['q'] for c in cuadros])
+        xy = lambda a: np.column_stack((
+            100 * (np.cos(a[:, 0]) + np.cos(a.sum(axis=1))),
+            100 * (np.sin(a[:, 0]) + np.sin(a.sum(axis=1))),
+        ))
+        np.testing.assert_allclose(resultado['xy'], xy(q), atol=1e-10)
+        np.testing.assert_allclose(resultado['xy_ref'], xy(referencia), atol=1e-10)
 
     def test_comparador_exige_trayectoria_calculada(self):
         self.assertFalse(self.app.exception)
